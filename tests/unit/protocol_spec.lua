@@ -1,0 +1,47 @@
+local Protocol = require("skynet_console.protocol")
+
+describe("skynet_console.protocol", function()
+    it("正确解析命令行选项、默认环境变量端口、watch 与命令拼接", function()
+        local r1 = Protocol.parse_args({ "top", "cpu", "1" }, { SKYNET_DEBUG_CONSOLE_PORT = "18001" })
+        assert.is_true(r1.ok)
+        assert.are.equal(18001, r1.port)
+        assert.is_nil(r1.watch_sec)
+        assert.are.equal("top cpu 1", r1.command)
+
+        local r2 = Protocol.parse_args({ "-p", "18002", "-w", "2.5", "-t", "15", "top", "mqlen" }, {})
+        assert.is_true(r2.ok)
+        assert.are.equal(18002, r2.port)
+        assert.are.equal(2.5, r2.watch_sec)
+        assert.are.equal(15, r2.timeout_sec)
+        assert.are.equal("top mqlen", r2.command)
+
+        -- 无命令时进入 REPL
+        local r3 = Protocol.parse_args({ "-p18003" }, {})
+        assert.is_true(r3.ok)
+        assert.are.equal(18003, r3.port)
+        assert.is_nil(r3.command)
+
+        -- -h 帮助
+        local r4 = Protocol.parse_args({ "-h" }, {})
+        assert.is_true(r4.ok)
+        assert.is_true(r4.help)
+    end)
+
+    it("拒绝缺少端口、非法端口、非法 watch 与未知选项", function()
+        assert.is_false(Protocol.parse_args({ "list" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-p", "0", "list" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-p", "70000", "list" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-p", "abc", "list" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-p", "18000", "-w", "0", "top" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-p", "18000", "-w", "1" }, {}).ok)
+        assert.is_false(Protocol.parse_args({ "-x" }, { SKYNET_DEBUG_CONSOLE_PORT = "18000" }).ok)
+    end)
+
+    it("正确识别行协议结束标记与地址归一化", function()
+        assert.are.equal("ok", Protocol.classify_line("<CMD OK>"))
+        assert.are.equal("error", Protocol.classify_line("<CMD Error>"))
+        assert.are.equal("data", Protocol.classify_line("hello"))
+        assert.are.equal(":0000000a", Protocol.normalize_addr_hex(10))
+        assert.are.equal(":0000000a", Protocol.normalize_addr_hex(":a"))
+    end)
+end)

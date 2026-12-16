@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+console_root=$(CDPATH= cd -P "$script_dir/.." && pwd)
+base_root=$(CDPATH= cd -P "$console_root/../.." 2>/dev/null && pwd || true)
+
+lua_bin="${SKYNET_LUA_BIN:-}"
+if [ -z "$lua_bin" ]; then
+    if [ -n "$base_root" ] && [ -x "$base_root/bin/lua" ]; then
+        lua_bin="$base_root/bin/lua"
+    elif command -v lua >/dev/null 2>&1; then
+        lua_bin=$(command -v lua)
+    else
+        printf '%s\n' "skynet-console: 找不到可用的 lua 解释器（可设置 SKYNET_LUA_BIN）" >&2
+        exit 1
+    fi
+fi
+
+if [ -n "$base_root" ] && [ -d "$base_root/luaclib" ]; then
+    LUA_CPATH="$base_root/luaclib/?.so;${LUA_CPATH:-}"
+    export LUA_CPATH
+fi
+
+exec "$lua_bin" "$console_root/client/console.lua" "$@"
