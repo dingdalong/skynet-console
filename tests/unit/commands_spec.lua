@@ -31,7 +31,7 @@ describe("skynet_console.commands", function()
                     end
                     return true, {
                         [":0000000a"] = { cpu = 1.1, message = 20, mqlen = 0, task = 1 },
-                        [":0000000b"] = { cpu = 2.5, message = 200, mqlen = 6, task = 3 },
+                        [":0000000b"] = { cpu = 2.5, message = 200, mqlen = 16, task = 3 },
                         [":0000000c"] = "TIMEOUT",
                     }
                 end

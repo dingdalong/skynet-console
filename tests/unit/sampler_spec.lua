@@ -89,12 +89,19 @@ describe("skynet_console.sampler", function()
         assert.are.equal(".database", by_mq[2].name)
         assert.are.equal(".agent_1", by_mq[3].name)
 
-        -- select_suspects 选中无响应、积压和高 CPU 服务
+        -- select_suspects 选中无响应、真实积压（>=10）和高 CPU 服务，忽略瞬时小排队（如 mqlen=5 且无高 CPU）
         local suspects = Sampler.select_suspects(rows)
         assert.are.equal(3, #suspects)
         assert.are.equal(".hung", suspects[1].name)
         assert.are.equal(".database", suspects[2].name)
         assert.are.equal(".agent_1", suspects[3].name)
+
+        local small_backlog = Sampler.select_suspects({
+            { addr = ":0000000a", name = ".main", cmd = "", status = "ok", cpu_pct = 5, mqlen = 3 },
+            { addr = ":0000000b", name = ".busy", cmd = "", status = "ok", cpu_pct = 5, mqlen = 10 },
+        })
+        assert.are.equal(1, #small_backlog)
+        assert.are.equal(".busy", small_backlog[1].name)
 
         -- render_top 与 format_diagnose 正常产出文本
         local top_text = Sampler.render_top(rows, summary, "cpu", 2.0)

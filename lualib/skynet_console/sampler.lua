@@ -282,12 +282,15 @@ end
 ---@field cpu_threshold number?
 ---@field max_suspects integer?
 
+Sampler.DEFAULT_BACKLOG_THRESHOLD = 10
+Sampler.DEFAULT_CPU_THRESHOLD = 80
+
 ---@param rows skynet_console.TopRow[]
 ---@param opts skynet_console.SuspectOpts?
 ---@return skynet_console.TopRow[]
 function Sampler.select_suspects(rows, opts)
-    local backlog_threshold = (opts and opts.backlog_threshold) or 1
-    local cpu_threshold = (opts and opts.cpu_threshold) or 80
+    local backlog_threshold = (opts and opts.backlog_threshold) or Sampler.DEFAULT_BACKLOG_THRESHOLD
+    local cpu_threshold = (opts and opts.cpu_threshold) or Sampler.DEFAULT_CPU_THRESHOLD
     local max_suspects = (opts and opts.max_suspects) or 5
 
     local suspects = {}
@@ -355,7 +358,11 @@ function Sampler.format_diagnose(report)
     }
 
     if #report.suspects == 0 then
-        sections[#sections + 1] = "(none: all services responsive, mqlen=0, cpu<80%)"
+        sections[#sections + 1] = string.format(
+            "(none: all services responsive, mqlen<%d, cpu<%d%%)",
+            Sampler.DEFAULT_BACKLOG_THRESHOLD,
+            Sampler.DEFAULT_CPU_THRESHOLD
+        )
     else
         for i = 1, #report.suspects do
             local s = report.suspects[i]

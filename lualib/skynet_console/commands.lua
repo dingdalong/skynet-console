@@ -638,9 +638,11 @@ function Commands.create(adapter)
         local interval_sec = parse_interval_sec(args[1])
         local rows, summary, actual_dt, services, names = sample_top(adapter, "cpu", interval_sec, nil)
         local top_text = Sampler.render_top(rows, summary, "cpu", actual_dt)
+        local backlog_threshold = Sampler.DEFAULT_BACKLOG_THRESHOLD
+        local cpu_threshold = Sampler.DEFAULT_CPU_THRESHOLD
         local suspects = Sampler.select_suspects(rows, {
-            backlog_threshold = 1,
-            cpu_threshold = 80,
+            backlog_threshold = backlog_threshold,
+            cpu_threshold = cpu_threshold,
             max_suspects = 5,
         })
 
@@ -670,10 +672,10 @@ function Commands.create(adapter)
             if s.status ~= "ok" then
                 reasons[#reasons + 1] = s.status
             end
-            if s.mqlen and s.mqlen >= 1 then
+            if s.mqlen and s.mqlen >= backlog_threshold then
                 reasons[#reasons + 1] = "mqlen=" .. tostring(s.mqlen)
             end
-            if s.cpu_pct and s.cpu_pct >= 80 then
+            if s.cpu_pct and s.cpu_pct >= cpu_threshold then
                 reasons[#reasons + 1] = "cpu=" .. Format.percent(s.cpu_pct)
             end
             local reason = table.concat(reasons, ",")
