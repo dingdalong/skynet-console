@@ -95,21 +95,43 @@ local adapter = {
         if #addrs == 0 then
             return results
         end
+        local self_addr = skynet.self()
         local req = skynet.request()
         local token_to_addr = {}
+        local pending = 0
         for i = 1, #addrs do
             local addr = addrs[i]
-            local token = table.pack(addr, "debug", cmd, ...)
-            token_to_addr[token] = addr
-            req:add(token)
+            if addr == self_addr and cmd == "STAT" then
+                -- 本服务直接内联读取自身指标，避免扇出回包瞬间把自己误判为高 mqlen/tasks 嫌疑服务。
+                results[addr] = {
+                    ok = true,
+                    res = {
+                        {
+                            task = skynet.task(),
+                            mqlen = skynet.stat("mqlen"),
+                            cpu = skynet.stat("cpu"),
+                            message = skynet.stat("message"),
+                        },
+                    },
+                }
+            elseif addr == self_addr and cmd == "MEM" then
+                results[addr] = { ok = true, res = { collectgarbage("count") } }
+            else
+                local token = table.pack(addr, "debug", cmd, ...)
+                token_to_addr[token] = addr
+                req:add(token)
+                pending = pending + 1
+            end
         end
-        for token, resp in req:select(timeout_ticks) do
-            local addr = token_to_addr[token]
-            if addr ~= nil then
-                if type(resp) == "table" then
-                    results[addr] = { ok = true, res = resp }
-                else
-                    results[addr] = { ok = false, err = "error" }
+        if pending > 0 then
+            for token, resp in req:select(timeout_ticks) do
+                local addr = token_to_addr[token]
+                if addr ~= nil then
+                    if type(resp) == "table" then
+                        results[addr] = { ok = true, res = resp }
+                    else
+                        results[addr] = { ok = false, err = "error" }
+                    end
                 end
             end
         end

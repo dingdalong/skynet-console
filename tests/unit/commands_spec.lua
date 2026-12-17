@@ -1,7 +1,8 @@
 local Commands = require("skynet_console.commands")
 
 describe("skynet_console.commands", function()
-    local adapter, handlers, clock_sec, stat_seq, prof_active, heap_dumped, registry_calls, batch_calls
+    local adapter, handlers, clock_sec, stat_seq, prof_active, heap_dumped, registry_calls, last_registry_timeout
+    local batch_calls, batch_log, launcher_log
 
     before_each(function()
         clock_sec = 100.0
@@ -9,10 +10,14 @@ describe("skynet_console.commands", function()
         prof_active = false
         heap_dumped = false
         registry_calls = 0
+        last_registry_timeout = nil
         batch_calls = 0
+        batch_log = {}
+        launcher_log = {}
 
         adapter = {
             launcher = function(_, cmd)
+                launcher_log[#launcher_log + 1] = cmd
                 if cmd == "LIST" then
                     return true, {
                         [":0000000a"] = "snlua main",
@@ -48,6 +53,24 @@ describe("skynet_console.commands", function()
                 if addr == 0x0c then
                     return false, "no response"
                 end
+                if cmd == "STAT" then
+                    if stat_seq <= 1 then
+                        if addr == 0x0a then
+                            return true, { { cpu = 1.0, message = 10, mqlen = 0, task = 1 } }
+                        end
+                        return true, { { cpu = 2.0, message = 100, mqlen = 4, task = 2 } }
+                    end
+                    if addr == 0x0a then
+                        return true, { { cpu = 1.1, message = 20, mqlen = 0, task = 1 } }
+                    end
+                    return true, { { cpu = 2.5, message = 200, mqlen = 16, task = 3 } }
+                end
+                if cmd == "MEM" then
+                    if addr == 0x0a then
+                        return true, { 100.0 }
+                    end
+                    return true, { 512.0 }
+                end
                 if cmd == "TASK" then
                     return true, { { ["session:1"] = "stack traceback:\n\tworker.lua:42" } }
                 end
@@ -65,6 +88,14 @@ describe("skynet_console.commands", function()
             end,
             call_debug_many = function(addrs, timeout_ticks, cmd, ...)
                 batch_calls = batch_calls + 1
+                if cmd == "STAT" then
+                    stat_seq = stat_seq + 1
+                end
+                local copy = {}
+                for i = 1, #addrs do
+                    copy[i] = addrs[i]
+                end
+                batch_log[#batch_log + 1] = { cmd = cmd, addrs = copy, timeout_ticks = timeout_ticks }
                 local out = {}
                 for i = 1, #addrs do
                     local a = addrs[i]
@@ -138,8 +169,9 @@ describe("skynet_console.commands", function()
                 end
                 return prof_active
             end,
-            list_registry_names = function()
+            list_registry_names = function(timeout_ticks)
                 registry_calls = registry_calls + 1
+                last_registry_timeout = timeout_ticks
                 return {
                     [":0000000a"] = ".main",
                     [":0000000b"] = ".worker",
@@ -259,15 +291,53 @@ describe("skynet_console.commands", function()
         stat_seq = 0
         registry_calls = 0
         batch_calls = 0
+        batch_log = {}
+        launcher_log = {}
         ok, out = Commands.execute(handlers, "diagnose 0.5")
         assert.is_true(ok)
         assert.are.equal(1, registry_calls)
-        assert.are.equal(1, batch_calls)
+        -- 2x STAT + 1x MEM + 1x TASK，全走并行直连探测，不通过 .launcher STAT/MEM
+        assert.are.equal(4, batch_calls)
+        assert.are.same({ "LIST" }, launcher_log)
         assert.matches("1. TOP SNAPSHOT", out, 1, true)
         assert.matches("2. SUSPECT SERVICES", out, 1, true)
         assert.matches("worker.lua:42", out, 1, true)
         assert.matches("3. PROCESS MEMORY", out, 1, true)
         assert.matches("4. NETWORK SUMMARY", out, 1, true)
+    end)
+
+    it("过载服务隔离：list 仅短超时查注册名，top/MEM 跳过 stat2 已无响应服务且不占 .launcher STAT/MEM", function()
+        launcher_log = {}
+        batch_log = {}
+        local ok_list = Commands.execute(handlers, "list")
+        assert.is_true(ok_list)
+        assert.are.same({ "LIST" }, launcher_log)
+        assert.are.equal(50, last_registry_timeout)
+        assert.are.equal(0, #batch_log)
+
+        stat_seq = 0
+        launcher_log = {}
+        batch_log = {}
+        local ok_top, out_top = Commands.execute(handlers, "top cpu 1")
+        assert.is_true(ok_top)
+        assert.matches("no response", out_top, 1, true)
+        assert.are.same({ "LIST" }, launcher_log)
+        assert.are.equal(3, #batch_log)
+        assert.are.equal("STAT", batch_log[1].cmd)
+        assert.are.equal(150, batch_log[1].timeout_ticks)
+        assert.are.equal("STAT", batch_log[2].cmd)
+        assert.are.equal("MEM", batch_log[3].cmd)
+        -- 0x0c 在 stat2 中无响应，MEM 阶段应跳过它，仅探测 0x0a 与 0x0b
+        assert.are.same({ 0x0a, 0x0b }, batch_log[3].addrs)
+
+        -- 无 call_debug_many 时兼容回退到 .launcher STAT/MEM
+        adapter.call_debug_many = nil
+        stat_seq = 0
+        launcher_log = {}
+        local ok_fb, out_fb = Commands.execute(handlers, "top cpu 1")
+        assert.is_true(ok_fb)
+        assert.matches("50.0%%", out_fb)
+        assert.are.same({ "LIST", "STAT", "STAT", "MEM" }, launcher_log)
     end)
 
     it("拒绝非法十六进制地址且无 registry 时 netstat/cmem 回退 launcher 命令行", function()

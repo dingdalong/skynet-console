@@ -5,6 +5,8 @@ local Sampler = require("skynet_console.sampler")
 local Commands = {}
 
 local DEFAULT_TIMEOUT_TICKS = 300 -- 3s
+local DEFAULT_PROBE_TIMEOUT_TICKS = 150 -- 1.5s（全服务并行探测默认超时，与节点 metrics 采集一致）
+local NAMES_TIMEOUT_TICKS = 50 -- 0.5s（注册名解析按尽力而为短超时，避免拖慢 list/netstat/cmem）
 local DEFAULT_CALL_TIMEOUT_TICKS = 1000 -- 10s
 local DEFAULT_TOP_INTERVAL_SEC = 1.0
 local MIN_TOP_INTERVAL_SEC = 0.05
@@ -79,7 +81,7 @@ local function fetch_names(adapter)
     if type(adapter.list_registry_names) ~= "function" then
         return names
     end
-    local ok, raw = pcall(adapter.list_registry_names, DEFAULT_TIMEOUT_TICKS)
+    local ok, raw = pcall(adapter.list_registry_names, NAMES_TIMEOUT_TICKS)
     if not ok or type(raw) ~= "table" then
         return names
     end
@@ -151,6 +153,58 @@ local function fetch_launcher_list_best_effort(adapter, timeout_ticks)
     return {}
 end
 
+---@param services table<string, string>
+---@return integer[] handles
+---@return table<integer, string> handle_to_hex
+local function extract_service_handles(services)
+    local handles = {}
+    local handle_to_hex = {}
+    for addr in pairs(services) do
+        local hex = Protocol.normalize_addr_hex(addr)
+        local num = tonumber(hex:sub(2), 16)
+        if num and not handle_to_hex[num] then
+            handles[#handles + 1] = num
+            handle_to_hex[num] = hex
+        end
+    end
+    table.sort(handles)
+    return handles, handle_to_hex
+end
+
+---@param adapter skynet_console.Adapter
+---@param services table<string, string>
+---@param probe_handles integer[]
+---@param timeout_ticks integer
+---@param cmd "STAT"|"MEM"
+---@return boolean ok
+---@return table<string, any>|string result
+local function probe_debug_all(adapter, services, probe_handles, timeout_ticks, cmd)
+    if type(adapter.call_debug_many) == "function" then
+        local out = {}
+        for addr in pairs(services) do
+            out[Protocol.normalize_addr_hex(addr)] = "TIMEOUT"
+        end
+        if #probe_handles > 0 then
+            local results = adapter.call_debug_many(probe_handles, timeout_ticks, cmd)
+            for i = 1, #probe_handles do
+                local handle = probe_handles[i]
+                local hex = Protocol.normalize_addr_hex(handle)
+                local item = results and results[handle]
+                if item and item.ok then
+                    local payload = type(item.res) == "table" and item.res[1] or item.res
+                    out[hex] = payload ~= nil and payload or "ERROR"
+                elseif item and item.err == "error" then
+                    out[hex] = "ERROR"
+                else
+                    out[hex] = "TIMEOUT"
+                end
+            end
+        end
+        return true, out
+    end
+    return adapter.launcher(timeout_ticks, cmd, timeout_ticks)
+end
+
 ---@param adapter skynet_console.Adapter
 ---@param sort_by "cpu"|"msg"|"mqlen"|"mem"
 ---@param interval_sec number
@@ -161,8 +215,11 @@ end
 ---@return table<string, string> services
 ---@return table<string, string> names
 local function sample_top(adapter, sort_by, interval_sec, shared_names)
+    local services = fetch_launcher_list(adapter, DEFAULT_PROBE_TIMEOUT_TICKS)
+    local all_handles = extract_service_handles(services)
+
     local t1 = adapter.now_sec()
-    local ok1, stat1 = adapter.launcher(DEFAULT_TIMEOUT_TICKS, "STAT", DEFAULT_TIMEOUT_TICKS)
+    local ok1, stat1 = probe_debug_all(adapter, services, all_handles, DEFAULT_PROBE_TIMEOUT_TICKS, "STAT")
     if not ok1 then
         error("首次 STAT 采样失败: " .. tostring(stat1), 0)
     end
@@ -170,13 +227,23 @@ local function sample_top(adapter, sort_by, interval_sec, shared_names)
     adapter.sleep_sec(interval_sec)
 
     local t2 = adapter.now_sec()
-    local ok2, stat2 = adapter.launcher(DEFAULT_TIMEOUT_TICKS, "STAT", DEFAULT_TIMEOUT_TICKS)
+    local ok2, stat2 = probe_debug_all(adapter, services, all_handles, DEFAULT_PROBE_TIMEOUT_TICKS, "STAT")
     if not ok2 then
         error("二次 STAT 采样失败: " .. tostring(stat2), 0)
     end
 
-    local ok_mem, mem = adapter.launcher(DEFAULT_TIMEOUT_TICKS, "MEM", DEFAULT_TIMEOUT_TICKS)
-    local services = fetch_launcher_list_best_effort(adapter, DEFAULT_TIMEOUT_TICKS)
+    -- 仅向 stat2 正常响应的服务采集 MEM，避免对已过载/卡死服务再等一轮超时并追加无用 debug 消息。
+    local ok_handles = {}
+    if type(stat2) == "table" then
+        for i = 1, #all_handles do
+            local handle = all_handles[i]
+            local hex = Protocol.normalize_addr_hex(handle)
+            if type(stat2[hex]) == "table" then
+                ok_handles[#ok_handles + 1] = handle
+            end
+        end
+    end
+    local ok_mem, mem = probe_debug_all(adapter, services, ok_handles, DEFAULT_PROBE_TIMEOUT_TICKS, "MEM")
     local names = shared_names or fetch_names(adapter)
     local dt = t2 - t1
     if dt <= 0 then
@@ -359,10 +426,17 @@ end
 ---@param timeout_raw string?
 ---@return string
 local function run_mem_command(adapter, cmd, timeout_raw)
-    local timeout_ticks = parse_timeout_ticks(timeout_raw, DEFAULT_TIMEOUT_TICKS)
+    local default_ticks = cmd == "GC" and DEFAULT_TIMEOUT_TICKS or DEFAULT_PROBE_TIMEOUT_TICKS
+    local timeout_ticks = parse_timeout_ticks(timeout_raw, default_ticks)
     local services = fetch_launcher_list(adapter, timeout_ticks)
     local names = fetch_names(adapter)
-    local ok, raw_mem = adapter.launcher(timeout_ticks, cmd, timeout_ticks)
+    local ok, raw_mem
+    if cmd == "MEM" then
+        local all_handles = extract_service_handles(services)
+        ok, raw_mem = probe_debug_all(adapter, services, all_handles, timeout_ticks, "MEM")
+    else
+        ok, raw_mem = adapter.launcher(timeout_ticks, cmd, timeout_ticks)
+    end
     if not ok then
         error(cmd .. " 执行失败: " .. tostring(raw_mem), 0)
     end
@@ -420,7 +494,7 @@ function Commands.create(adapter)
     end
 
     function handlers.list()
-        local services = fetch_launcher_list(adapter, DEFAULT_TIMEOUT_TICKS)
+        local services = fetch_launcher_list(adapter, DEFAULT_PROBE_TIMEOUT_TICKS)
         local names = fetch_names(adapter)
         local addrs = {}
         for addr in pairs(services) do
@@ -454,10 +528,11 @@ function Commands.create(adapter)
     end
 
     function handlers.stat(args)
-        local timeout_ticks = parse_timeout_ticks(args[1], DEFAULT_TIMEOUT_TICKS)
+        local timeout_ticks = parse_timeout_ticks(args[1], DEFAULT_PROBE_TIMEOUT_TICKS)
         local services = fetch_launcher_list(adapter, timeout_ticks)
         local names = fetch_names(adapter)
-        local ok, raw_stat = adapter.launcher(timeout_ticks, "STAT", timeout_ticks)
+        local all_handles = extract_service_handles(services)
+        local ok, raw_stat = probe_debug_all(adapter, services, all_handles, timeout_ticks, "STAT")
         if not ok then
             error("STAT 执行失败: " .. tostring(raw_stat), 0)
         end
