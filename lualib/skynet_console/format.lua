@@ -1,9 +1,15 @@
 local Format = {}
 
+---@param value any
+---@return boolean
+local function is_finite_number(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
 ---@param value number?
 ---@return string
 function Format.bytes(value)
-    if type(value) ~= "number" or value ~= value then
+    if not is_finite_number(value) then
         return "-"
     end
     local abs_v = math.abs(value)
@@ -22,7 +28,7 @@ end
 ---@param kb number?
 ---@return string
 function Format.kb(kb)
-    if type(kb) ~= "number" or kb ~= kb then
+    if not is_finite_number(kb) then
         return "-"
     end
     if math.abs(kb) < 1024 then
@@ -37,7 +43,7 @@ end
 ---@param value number?
 ---@return string
 function Format.percent(value)
-    if type(value) ~= "number" or value ~= value then
+    if not is_finite_number(value) then
         return "-"
     end
     return string.format("%.1f%%", value)
@@ -47,7 +53,7 @@ end
 ---@param decimals integer?
 ---@return string
 function Format.number(value, decimals)
-    if type(value) ~= "number" or value ~= value then
+    if not is_finite_number(value) then
         return "-"
     end
     local d = decimals or 1
@@ -60,7 +66,7 @@ end
 ---@param sec number?
 ---@return string
 function Format.duration_ms(sec)
-    if type(sec) ~= "number" or sec ~= sec then
+    if not is_finite_number(sec) then
         return "-"
     end
     local ms = sec * 1000

@@ -1,13 +1,15 @@
 local Commands = require("skynet_console.commands")
 
 describe("skynet_console.commands", function()
-    local adapter, handlers, clock_sec, stat_seq, prof_active, heap_dumped
+    local adapter, handlers, clock_sec, stat_seq, prof_active, heap_dumped, registry_calls, batch_calls
 
     before_each(function()
         clock_sec = 100.0
         stat_seq = 0
         prof_active = false
         heap_dumped = false
+        registry_calls = 0
+        batch_calls = 0
 
         adapter = {
             launcher = function(_, cmd)
@@ -61,6 +63,16 @@ describe("skynet_console.commands", function()
                 end
                 return false, "error"
             end,
+            call_debug_many = function(addrs, timeout_ticks, cmd, ...)
+                batch_calls = batch_calls + 1
+                local out = {}
+                for i = 1, #addrs do
+                    local a = addrs[i]
+                    local ok_d, res_d = adapter.call_debug(a, timeout_ticks, cmd, ...)
+                    out[a] = ok_d and { ok = true, res = res_d } or { ok = false, err = res_d }
+                end
+                return out
+            end,
             call_lua = function(addr, _, ...)
                 if addr == 0x0c then
                     return false, "no response"
@@ -80,9 +92,6 @@ describe("skynet_console.commands", function()
             harbor = function()
                 return 0
             end,
-            address = function(h)
-                return string.format(":%08x", h)
-            end,
             now_sec = function()
                 return clock_sec
             end,
@@ -93,19 +102,17 @@ describe("skynet_console.commands", function()
                 return {
                     {
                         id = 1,
-                        protocol = "TCP",
                         address = 0x0b,
                         type = "LISTEN",
                         read = 0,
                         write = 0,
                         wbuffer = 0,
-                        listening = "127.0.0.1:8080",
+                        sock = "127.0.0.1:8080",
                     },
                     {
                         id = 2,
-                        protocol = "TCP",
                         address = 0x0b,
-                        type = "CONNECTED",
+                        type = "TCP",
                         read = 4096,
                         write = 8192,
                         wbuffer = 1024,
@@ -132,6 +139,7 @@ describe("skynet_console.commands", function()
                 return prof_active
             end,
             list_registry_names = function()
+                registry_calls = registry_calls + 1
                 return {
                     [":0000000a"] = ".main",
                     [":0000000b"] = ".worker",
@@ -214,6 +222,8 @@ describe("skynet_console.commands", function()
         ok, out = Commands.execute(handlers, "netstat")
         assert.is_true(ok)
         assert.matches("sockets=2", out, 1, true)
+        assert.matches("127.0.0.1:8080", out, 1, true)
+        assert.matches("127.0.0.1:50000", out, 1, true)
         assert.matches("wbuffer=1.0 KB", out, 1, true)
 
         ok, out = Commands.execute(handlers, "cmem")
@@ -247,12 +257,41 @@ describe("skynet_console.commands", function()
         assert.matches("deactive", out)
 
         stat_seq = 0
+        registry_calls = 0
+        batch_calls = 0
         ok, out = Commands.execute(handlers, "diagnose 0.5")
         assert.is_true(ok)
+        assert.are.equal(1, registry_calls)
+        assert.are.equal(1, batch_calls)
         assert.matches("1. TOP SNAPSHOT", out, 1, true)
         assert.matches("2. SUSPECT SERVICES", out, 1, true)
         assert.matches("worker.lua:42", out, 1, true)
         assert.matches("3. PROCESS MEMORY", out, 1, true)
         assert.matches("4. NETWORK SUMMARY", out, 1, true)
+    end)
+
+    it("拒绝非法十六进制地址且无 registry 时 netstat/cmem 回退 launcher 命令行", function()
+        local ok_bad1 = Commands.execute(handlers, "ping :-1")
+        assert.is_false(ok_bad1)
+        local ok_bad2 = Commands.execute(handlers, "ping :0")
+        assert.is_false(ok_bad2)
+
+        adapter.list_registry_names = function()
+            return {}
+        end
+        adapter.cmem = function()
+            return {
+                total = 1024,
+                block = 2,
+                info = { [0x0b] = 1024 },
+            }
+        end
+        local ok_ns, out_ns = Commands.execute(handlers, "netstat")
+        assert.is_true(ok_ns)
+        assert.matches("snlua worker", out_ns, 1, true)
+
+        local ok_cm, out_cm = Commands.execute(handlers, "cmem")
+        assert.is_true(ok_cm)
+        assert.matches("snlua worker", out_cm, 1, true)
     end)
 end)

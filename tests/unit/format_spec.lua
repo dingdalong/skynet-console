@@ -8,6 +8,9 @@ describe("skynet_console.format", function()
         assert.are.equal("1.50 MB", Format.bytes(1.5 * 1024 * 1024))
         assert.are.equal("2.00 GB", Format.bytes(2 * 1024 * 1024 * 1024))
         assert.are.equal("-", Format.bytes(nil))
+        assert.are.equal("-", Format.bytes(math.huge))
+        assert.are.equal("-", Format.number(math.huge, 0))
+        assert.are.equal("-", Format.percent(-math.huge))
 
         assert.are.equal("512.0 KB", Format.kb(512))
         assert.are.equal("2.50 MB", Format.kb(2560))
@@ -24,7 +27,7 @@ describe("skynet_console.format", function()
             { "ADDR", "CPU%", "NAME" },
             {
                 { ":0000000a", "12.5%", ".main" },
-                { ":0000000b", "0.1%",  ".database" },
+                { ":0000000b", "0.1%", ".database" },
             },
             { "left", "right", "left" }
         )

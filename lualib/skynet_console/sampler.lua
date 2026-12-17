@@ -121,13 +121,7 @@ function Sampler.compute_top(opts)
     local sort_by = opts.sort_by or "cpu"
 
     local addr_set = {}
-    for addr in pairs(services) do
-        addr_set[addr] = true
-    end
     for addr in pairs(stat2) do
-        addr_set[addr] = true
-    end
-    for addr in pairs(mem) do
         addr_set[addr] = true
     end
 

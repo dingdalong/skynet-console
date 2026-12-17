@@ -120,4 +120,31 @@ describe("skynet_console.sampler", function()
         assert.matches(".hung", diag, 1, true)
         assert.matches("db.lua:10", diag, 1, true)
     end)
+
+    it("采样窗口内正常退出或新启动的服务不误报为 no response", function()
+        local rows, summary = Sampler.compute_top({
+            services = {
+                [":0000000a"] = "snlua main",
+                [":0000000e"] = "snlua exited_cleanly",
+            },
+            names = { [":0000000a"] = ".main" },
+            stat1 = {
+                [":0000000a"] = { cpu = 1.0, message = 10, mqlen = 0, task = 1 },
+                [":0000000e"] = { cpu = 0.2, message = 5, mqlen = 0, task = 0 },
+            },
+            stat2 = {
+                [":0000000a"] = { cpu = 1.1, message = 20, mqlen = 0, task = 1 },
+            },
+            mem = {
+                [":0000000a"] = "100.00 Kb (snlua main)",
+                [":0000000f"] = "64.00 Kb (snlua spawned_after_stat2)",
+            },
+            dt = 1.0,
+            sort_by = "cpu",
+        })
+        assert.are.equal(1, summary.total)
+        assert.are.equal(1, summary.ok)
+        assert.are.equal(0, summary.no_response)
+        assert.are.equal(":0000000a", rows[1].addr)
+    end)
 end)

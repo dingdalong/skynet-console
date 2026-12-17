@@ -3,6 +3,7 @@ local Protocol = {}
 Protocol.CMD_OK = "<CMD OK>"
 Protocol.CMD_ERROR = "<CMD Error>"
 Protocol.DEFAULT_TIMEOUT_SEC = 30
+Protocol.MAX_DURATION_SEC = 86400
 
 ---@param cmdline string
 ---@return string[]
@@ -69,7 +70,7 @@ end
 ---@return number?
 local function parse_positive_number(raw)
     local n = tonumber(raw)
-    if n == nil or n ~= n or n <= 0 or n == math.huge then
+    if n == nil or n ~= n or n <= 0 or n == math.huge or n > Protocol.MAX_DURATION_SEC then
         return nil
     end
     return n
@@ -147,7 +148,18 @@ function Protocol.parse_args(argv, env)
         return { ok = false, err = "无效的端口（须为 1..65535 整数）: " .. tostring(port_raw) }
     end
 
-    local command = #cmd_parts > 0 and table.concat(cmd_parts, " ") or nil
+    local command = nil
+    if #cmd_parts > 0 then
+        local raw_cmd = table.concat(cmd_parts, " ")
+        if raw_cmd:find("[\r\n]") then
+            return { ok = false, err = "命令不能包含换行符" }
+        end
+        local trimmed = raw_cmd:match("^%s*(.-)%s*$")
+        if trimmed == "" then
+            return { ok = false, err = "命令不能为空" }
+        end
+        command = trimmed
+    end
     if watch_sec ~= nil and command == nil then
         return { ok = false, err = "使用 -w 刷新模式时必须指定要执行的命令" }
     end

@@ -4,7 +4,7 @@ local Sampler = require("skynet_console.sampler")
 
 local Commands = {}
 
-local DEFAULT_TIMEOUT_TICKS = 300       -- 3s
+local DEFAULT_TIMEOUT_TICKS = 300 -- 3s
 local DEFAULT_CALL_TIMEOUT_TICKS = 1000 -- 10s
 local DEFAULT_TOP_INTERVAL_SEC = 1.0
 local MIN_TOP_INTERVAL_SEC = 0.05
@@ -32,10 +32,10 @@ local HELP_ENTRIES = {
 ---@class skynet_console.Adapter
 ---@field launcher fun(timeout_ticks: integer, cmd: string, ...: any): boolean, any
 ---@field call_debug fun(addr: integer, timeout_ticks: integer, cmd: string, ...: any): boolean, any
+---@field call_debug_many (fun(addrs: integer[], timeout_ticks: integer, cmd: string, ...: any): table<integer, { ok: boolean, res: any?, err: string? }>)?
 ---@field call_lua fun(addr: integer, timeout_ticks: integer, ...: any): boolean, any
 ---@field localname fun(name: string): integer?
 ---@field harbor fun(): integer
----@field address fun(handle: integer): string
 ---@field now_sec fun(): number
 ---@field sleep_sec fun(sec: number)
 ---@field netstat fun(): table[]
@@ -116,12 +116,15 @@ local function resolve_address(adapter, raw_addr, names)
         error("找不到服务名: " .. raw_addr, 0)
     end
     if prefix == ":" then
-        local num = tonumber(raw_addr:sub(2), 16)
-        assert(num ~= nil, "无效的服务地址: " .. raw_addr)
+        local hex_part = raw_addr:sub(2)
+        assert(hex_part:match("^%x+$") ~= nil, "无效的服务地址: " .. raw_addr)
+        local num = tonumber(hex_part, 16)
+        assert(num ~= nil and num >= 1 and num <= 0xffffffff, "无效的服务地址: " .. raw_addr)
         return num, Protocol.normalize_addr_hex(num)
     end
+    assert(raw_addr:match("^%x+$") ~= nil, "无效的服务地址: " .. raw_addr)
     local num = tonumber(raw_addr, 16)
-    assert(num ~= nil, "无效的服务地址: " .. raw_addr)
+    assert(num ~= nil and num >= 1 and num <= 0xffffff, "无效的服务地址: " .. raw_addr)
     local full = num | (adapter.harbor() << 24)
     return full, Protocol.normalize_addr_hex(full)
 end
@@ -138,15 +141,26 @@ local function fetch_launcher_list(adapter, timeout_ticks)
 end
 
 ---@param adapter skynet_console.Adapter
+---@param timeout_ticks integer
+---@return table<string, string>
+local function fetch_launcher_list_best_effort(adapter, timeout_ticks)
+    local ok, list = adapter.launcher(timeout_ticks, "LIST")
+    if ok and type(list) == "table" then
+        return list
+    end
+    return {}
+end
+
+---@param adapter skynet_console.Adapter
 ---@param sort_by "cpu"|"msg"|"mqlen"|"mem"
 ---@param interval_sec number
+---@param shared_names table<string, string>?
 ---@return skynet_console.TopRow[] rows
 ---@return skynet_console.TopSummary summary
 ---@return number actual_dt
-local function sample_top(adapter, sort_by, interval_sec)
-    local services = fetch_launcher_list(adapter, DEFAULT_TIMEOUT_TICKS)
-    local names = fetch_names(adapter)
-
+---@return table<string, string> services
+---@return table<string, string> names
+local function sample_top(adapter, sort_by, interval_sec, shared_names)
     local t1 = adapter.now_sec()
     local ok1, stat1 = adapter.launcher(DEFAULT_TIMEOUT_TICKS, "STAT", DEFAULT_TIMEOUT_TICKS)
     if not ok1 then
@@ -162,6 +176,8 @@ local function sample_top(adapter, sort_by, interval_sec)
     end
 
     local ok_mem, mem = adapter.launcher(DEFAULT_TIMEOUT_TICKS, "MEM", DEFAULT_TIMEOUT_TICKS)
+    local services = fetch_launcher_list_best_effort(adapter, DEFAULT_TIMEOUT_TICKS)
+    local names = shared_names or fetch_names(adapter)
     local dt = t2 - t1
     if dt <= 0 then
         dt = interval_sec
@@ -176,14 +192,17 @@ local function sample_top(adapter, sort_by, interval_sec)
         dt = dt,
         sort_by = sort_by,
     })
-    return rows, summary, dt
+    return rows, summary, dt, services, names
 end
 
 ---@param adapter skynet_console.Adapter
+---@param shared_names table<string, string>?
+---@param shared_services table<string, string>?
 ---@return string
-local function format_cmem(adapter)
+local function format_cmem(adapter, shared_names, shared_services)
     local info = adapter.cmem()
-    local names = fetch_names(adapter)
+    local names = shared_names or fetch_names(adapter)
+    local services = shared_services or fetch_launcher_list_best_effort(adapter, DEFAULT_TIMEOUT_TICKS)
     local lines = {}
 
     local total = tonumber(info.total) or 0
@@ -195,8 +214,10 @@ local function format_cmem(adapter)
             math.floor(total),
             math.floor(block)
         )
-    else
+    elseif info.rss_bytes ~= nil then
         lines[#lines + 1] = "jemalloc_total=0 B (jemalloc 未启用，按进程 RSS 兜底)"
+    else
+        lines[#lines + 1] = "jemalloc_total=0 B (jemalloc 未启用，无法读取进程内存)"
     end
     if info.rss_bytes ~= nil then
         local vm_part = info.vmsize_bytes and (" vmsize=" .. Format.bytes(info.vmsize_bytes)) or ""
@@ -209,7 +230,7 @@ local function format_cmem(adapter)
             local hex = Protocol.normalize_addr_hex(handle)
             per_svc[#per_svc + 1] = {
                 addr = hex,
-                name = names[hex] or hex,
+                name = names[hex] or services[hex] or hex,
                 bytes = tonumber(bytes) or 0,
             }
         end
@@ -232,6 +253,9 @@ local function format_cmem(adapter)
             rows,
             { "left", "left", "right", "right" }
         )
+        if #per_svc > limit then
+            lines[#lines + 1] = string.format("... (%d more services omitted)", #per_svc - limit)
+        end
     end
 
     return table.concat(lines, "\n")
@@ -239,10 +263,13 @@ end
 
 ---@param adapter skynet_console.Adapter
 ---@param max_rows integer?
+---@param shared_names table<string, string>?
+---@param shared_services table<string, string>?
 ---@return string
-local function format_netstat(adapter, max_rows)
+local function format_netstat(adapter, max_rows, shared_names, shared_services)
     local stat = adapter.netstat() or {}
-    local names = fetch_names(adapter)
+    local names = shared_names or fetch_names(adapter)
+    local services = shared_services or fetch_launcher_list_best_effort(adapter, DEFAULT_TIMEOUT_TICKS)
     local total_read = 0
     local total_write = 0
     local total_wbuf = 0
@@ -262,14 +289,13 @@ local function format_netstat(adapter, max_rows)
         by_type[stype] = (by_type[stype] or 0) + 1
         entries[#entries + 1] = {
             id = item.id or 0,
-            proto = tostring(item.protocol or "-"),
             addr = hex,
-            name = names[hex] or hex,
+            name = names[hex] or services[hex] or hex,
             stype = stype,
             read_b = read_b,
             write_b = write_b,
             wbuf_b = wbuf_b,
-            peer = tostring(item.peer or item.listening or "-"),
+            endpoint = tostring(item.peer or item.sock or item.listening or "-"),
         }
     end
 
@@ -308,20 +334,19 @@ local function format_netstat(adapter, max_rows)
         local e = entries[i]
         rows[i] = {
             tostring(e.id),
-            e.proto,
             e.addr,
             e.name,
             e.stype,
             Format.bytes(e.read_b),
             Format.bytes(e.write_b),
             Format.bytes(e.wbuf_b),
-            e.peer,
+            e.endpoint,
         }
     end
     local tbl = Format.table(
-        { "ID", "PROTO", "ADDR", "NAME", "TYPE", "READ", "WRITE", "WBUF", "PEER" },
+        { "ID", "ADDR", "NAME", "TYPE", "READ", "WRITE", "WBUF", "ENDPOINT" },
         rows,
-        { "right", "left", "left", "left", "left", "right", "right", "right", "left" }
+        { "right", "left", "left", "left", "right", "right", "right", "left" }
     )
     if #entries > limit then
         return summary .. "\n" .. tbl .. string.format("\n... (%d more sockets omitted)", #entries - limit)
@@ -472,11 +497,11 @@ function Commands.create(adapter)
     end
 
     function handlers.task(args)
-        local names = fetch_names(adapter)
-        local handle, hex = resolve_address(adapter, args[1], names)
+        local handle, hex = resolve_address(adapter, args[1], nil)
+        local label = (type(args[1]) == "string" and args[1]:sub(1, 1) == ".") and args[1] or hex
         local ok, res = adapter.call_debug(handle, DEFAULT_TIMEOUT_TICKS, "TASK")
         if not ok then
-            return string.format("%s (%s): %s", hex, names[hex] or hex, tostring(res))
+            return string.format("%s (%s): %s", hex, label, tostring(res))
         end
         local tasks = type(res) == "table" and res[1] or res
         if type(tasks) ~= "table" then
@@ -490,9 +515,9 @@ function Commands.create(adapter)
             return tostring(a) < tostring(b)
         end)
         if #keys == 0 then
-            return string.format("%s (%s): (no pending tasks)", hex, names[hex] or hex)
+            return string.format("%s (%s): (no pending tasks)", hex, label)
         end
-        local lines = { string.format("%s (%s): %d task(s)", hex, names[hex] or hex, #keys) }
+        local lines = { string.format("%s (%s): %d task(s)", hex, label, #keys) }
         for i = 1, #keys do
             local k = keys[i]
             lines[#lines + 1] = string.format("[%s]\n%s", tostring(k), tostring(tasks[k]))
@@ -501,11 +526,11 @@ function Commands.create(adapter)
     end
 
     function handlers.info(args)
-        local names = fetch_names(adapter)
-        local handle, hex = resolve_address(adapter, args[1], names)
+        local handle, hex = resolve_address(adapter, args[1], nil)
+        local label = (type(args[1]) == "string" and args[1]:sub(1, 1) == ".") and args[1] or hex
         local ok, res = adapter.call_debug(handle, DEFAULT_TIMEOUT_TICKS, "INFO", table.unpack(args, 2))
         if not ok then
-            return string.format("%s (%s): %s", hex, names[hex] or hex, tostring(res))
+            return string.format("%s (%s): %s", hex, label, tostring(res))
         end
         local payload = type(res) == "table" and res[1] or res
         if payload == nil then
@@ -518,8 +543,8 @@ function Commands.create(adapter)
     end
 
     function handlers.ping(args)
-        local names = fetch_names(adapter)
-        local handle, hex = resolve_address(adapter, args[1], names)
+        local handle, hex = resolve_address(adapter, args[1], nil)
+        local label = (type(args[1]) == "string" and args[1]:sub(1, 1) == ".") and args[1] or hex
         local t1 = adapter.now_sec()
         local ok, res = adapter.call_debug(handle, DEFAULT_TIMEOUT_TICKS, "PING")
         local dt = adapter.now_sec() - t1
@@ -527,22 +552,21 @@ function Commands.create(adapter)
             dt = 0
         end
         if not ok then
-            return string.format("%s (%s): %s", hex, names[hex] or hex, tostring(res))
+            return string.format("%s (%s): %s", hex, label, tostring(res))
         end
-        return string.format("pong %s (%s) %s", hex, names[hex] or hex, Format.duration_ms(dt))
+        return string.format("pong %s (%s) %s", hex, label, Format.duration_ms(dt))
     end
 
     function handlers.netstat()
-        return format_netstat(adapter, nil)
+        return format_netstat(adapter, nil, nil, nil)
     end
 
     function handlers.cmem()
-        return format_cmem(adapter)
+        return format_cmem(adapter, nil, nil)
     end
 
     function handlers.call(args, raw_cmdline)
-        local names = fetch_names(adapter)
-        local handle = resolve_address(adapter, args[1], names)
+        local handle = resolve_address(adapter, args[1], nil)
         local expr = assert(raw_cmdline:match("^%s*%S+%s+%S+%s+(.+)$"), "call 需要参数: call <addr> <lua参数...>")
         local chunk, load_err = load("return " .. expr, "skynet_console", "t", {})
         assert(chunk ~= nil, "无效的 Lua 参数表达式: " .. tostring(load_err))
@@ -571,8 +595,7 @@ function Commands.create(adapter)
     end
 
     function handlers.inject(args)
-        local names = fetch_names(adapter)
-        local handle = resolve_address(adapter, args[1], names)
+        local handle = resolve_address(adapter, args[1], nil)
         local filename = assert(args[2], "inject 需要脚本路径: inject <addr> <file> [args...]")
         local source, read_err = adapter.read_file(filename)
         if not source then
@@ -613,13 +636,31 @@ function Commands.create(adapter)
 
     function handlers.diagnose(args)
         local interval_sec = parse_interval_sec(args[1])
-        local rows, summary, actual_dt = sample_top(adapter, "cpu", interval_sec)
+        local rows, summary, actual_dt, services, names = sample_top(adapter, "cpu", interval_sec, nil)
         local top_text = Sampler.render_top(rows, summary, "cpu", actual_dt)
         local suspects = Sampler.select_suspects(rows, {
             backlog_threshold = 1,
             cpu_threshold = 80,
             max_suspects = 5,
         })
+
+        local probe_addrs = {}
+        local suspect_handles = {}
+        for i = 1, #suspects do
+            local s = suspects[i]
+            if s.status == "ok" then
+                local handle = tonumber(s.addr:sub(2), 16)
+                if handle then
+                    probe_addrs[#probe_addrs + 1] = handle
+                    suspect_handles[i] = handle
+                end
+            end
+        end
+
+        local batch_results = nil
+        if #probe_addrs > 0 and type(adapter.call_debug_many) == "function" then
+            batch_results = adapter.call_debug_many(probe_addrs, DEFAULT_TIMEOUT_TICKS, "TASK")
+        end
 
         ---@type skynet_console.DiagnoseTaskDump[]
         local dumps = {}
@@ -644,9 +685,15 @@ function Commands.create(adapter)
                     status = s.status,
                 }
             else
-                local handle = tonumber(s.addr:sub(2), 16)
+                local handle = suspect_handles[i]
                 if handle then
-                    local ok, res = adapter.call_debug(handle, DEFAULT_TIMEOUT_TICKS, "TASK")
+                    local ok, res
+                    if batch_results and batch_results[handle] then
+                        ok = batch_results[handle].ok
+                        res = ok and batch_results[handle].res or batch_results[handle].err
+                    else
+                        ok, res = adapter.call_debug(handle, DEFAULT_TIMEOUT_TICKS, "TASK")
+                    end
                     if ok then
                         local tasks = type(res) == "table" and res[1] or nil
                         dumps[#dumps + 1] = {
@@ -673,8 +720,8 @@ function Commands.create(adapter)
             timestamp = adapter.utc_timestamp(),
             top_text = top_text,
             suspects = dumps,
-            cmem_text = format_cmem(adapter),
-            netstat_text = format_netstat(adapter, 20),
+            cmem_text = format_cmem(adapter, names, services),
+            netstat_text = format_netstat(adapter, 20, names, services),
         })
     end
 

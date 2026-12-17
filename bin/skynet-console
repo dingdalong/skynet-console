@@ -18,7 +18,7 @@ if [ -z "$lua_bin" ]; then
 fi
 
 if [ -n "$base_root" ] && [ -d "$base_root/luaclib" ]; then
-    LUA_CPATH="$base_root/luaclib/?.so;${LUA_CPATH:-}"
+    LUA_CPATH="$base_root/luaclib/?.so;${LUA_CPATH:-;}"
     export LUA_CPATH
 fi
 

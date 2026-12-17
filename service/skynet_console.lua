@@ -7,7 +7,7 @@ local Commands = require("skynet_console.commands")
 local Protocol = require("skynet_console.protocol")
 
 local raw_args = table.pack(...)
-local bind_host = "127.0.0.1"
+local bind_host = nil
 local port = nil
 local registry_service = nil
 
@@ -15,13 +15,17 @@ for i = 1, raw_args.n do
     local item = tostring(raw_args[i])
     local reg = item:match("^registry=(.+)$")
     if reg then
+        assert(registry_service == nil, "skynet_console 重复指定 registry 参数: " .. item)
         registry_service = reg
     elseif item:match("^%d+$") then
+        assert(port == nil, "skynet_console 重复指定端口参数: " .. item)
         port = math.tointeger(item)
     else
+        assert(bind_host == nil, "skynet_console 未知多余参数: " .. item)
         bind_host = item
     end
 end
+bind_host = bind_host or "127.0.0.1"
 
 assert(bind_host == "127.0.0.1", "skynet_console 仅允许绑定 127.0.0.1，拒绝: " .. tostring(bind_host))
 assert(port ~= nil and port >= 1 and port <= 65535, "skynet_console 缺少有效监听端口")
@@ -37,12 +41,16 @@ local MAX_HTTP_BODY_BYTES = 8192
 local function request_one(addr, proto, timeout_ticks, ...)
     local target = addr
     if type(target) == "string" then
-        target = skynet.localname(target)
+        if target:sub(1, 1) == ":" and target:sub(2):match("^%x+$") then
+            target = tonumber(target:sub(2), 16)
+        else
+            target = skynet.localname(target)
+        end
         if not target then
             return false, "no response"
         end
     end
-    local req <close> = skynet.request()
+    local req = skynet.request()
     req:add(table.pack(target, proto, ...))
     for _, resp in req:select(timeout_ticks) do
         if type(resp) == "table" then
@@ -82,6 +90,37 @@ local adapter = {
     call_debug = function(addr, timeout_ticks, cmd, ...)
         return request_one(addr, "debug", timeout_ticks, cmd, ...)
     end,
+    call_debug_many = function(addrs, timeout_ticks, cmd, ...)
+        local results = {}
+        if #addrs == 0 then
+            return results
+        end
+        local req = skynet.request()
+        local token_to_addr = {}
+        for i = 1, #addrs do
+            local addr = addrs[i]
+            local token = table.pack(addr, "debug", cmd, ...)
+            token_to_addr[token] = addr
+            req:add(token)
+        end
+        for token, resp in req:select(timeout_ticks) do
+            local addr = token_to_addr[token]
+            if addr ~= nil then
+                if type(resp) == "table" then
+                    results[addr] = { ok = true, res = resp }
+                else
+                    results[addr] = { ok = false, err = "error" }
+                end
+            end
+        end
+        for i = 1, #addrs do
+            local addr = addrs[i]
+            if results[addr] == nil then
+                results[addr] = { ok = false, err = "no response" }
+            end
+        end
+        return results
+    end,
     call_lua = function(addr, timeout_ticks, ...)
         return request_one(addr, "lua", timeout_ticks, ...)
     end,
@@ -90,9 +129,6 @@ local adapter = {
     end,
     harbor = function()
         return skynet.harbor(skynet.self())
-    end,
-    address = function(handle)
-        return skynet.address(handle)
     end,
     now_sec = function()
         if type(skynet.hpc) == "function" then
@@ -150,9 +186,9 @@ local adapter = {
         if not f then
             return nil, err
         end
-        local content = f:read("a")
+        local content, read_err = f:read("a")
         f:close()
-        return content, nil
+        return content, read_err
     end,
     utc_timestamp = function()
         return tostring(os.date("!%Y-%m-%dT%H:%M:%SZ"))
@@ -194,7 +230,7 @@ local function console_main_loop(id, addr)
     write_line(id, "Welcome to skynet console")
     skynet.error(addr, "connected")
 
-    local ok, err = pcall(function()
+    local ok, err = xpcall(function()
         while true do
             local raw_line = socket.readline(id, "\n")
             if not raw_line then
@@ -227,7 +263,7 @@ local function console_main_loop(id, addr)
                 run_cmdline(id, line)
             end
         end
-    end)
+    end, debug.traceback)
 
     if not ok then
         skynet.error("skynet_console error", id, err)
